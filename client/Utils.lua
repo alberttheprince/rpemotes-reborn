@@ -531,12 +531,12 @@ ServerProps = {
 }
 
 
-AddStateBagChangeHandler('rpemotes:props', nil, function(bagName, key, value, reserved, replicated)
-    if replicated then return end
-    local ply = GetPlayerFromStateBagName(bagName)
-    if ply == 0 then return end
+---Deletes the props this client made for a player's ped, then makes the ones `value` asks for.
+---@param ply integer player index on this client
+---@param value any the player's 'rpemotes:props' state
+---@param skipWait? boolean don't wait for EmoteDuration (the emote started a while ago)
+local function syncPlayerProps(ply, value, skipWait)
     local ped = GetPlayerPed(ply)
-    local serverSource = GetPlayerServerId(ply)
 
     if ServerProps[ped] and #ServerProps[ped] > 0 then
         for _, v in pairs(ServerProps[ped]) do
@@ -547,23 +547,48 @@ AddStateBagChangeHandler('rpemotes:props', nil, function(bagName, key, value, re
         ServerProps[ped] = nil
     end
 
-    if type(value) == "table" and value.Emote ~= nil then
-        local emoteData = value.emoteType == EmoteType.SHARED and SharedEmoteData[value.Emote] or EmoteData[value.Emote]
-        if not emoteData or not emoteData.AnimationOptions or not emoteData.AnimationOptions.Prop then
-            DebugPrint("rpemotes:props statebag: no prop emote named", value.Emote)
-            return
-        end
+    if type(value) ~= "table" or value.Emote == nil then return end
+    -- The ped isn't there yet: the loop below makes the props once it is.
+    if ped == 0 or not DoesEntityExist(ped) then return end
 
-        if not ServerProps[ped] then ServerProps[ped] = {} end
-        -- Overly cautious? Maybe.
-        local gameTime = GetGameTimer()
-        DebugPrint("creating props")
-        while not DoesEntityExist(ped) do
-            ped = GetPlayerPed(ply)
-            Wait(0)
+    ServerProps[ped] = ServerProps[ped] or {}
+    local emoteData = value.emoteType == EmoteType.SHARED and SharedEmoteData[value.Emote] or EmoteData[value.Emote]
+    if not emoteData or not emoteData.AnimationOptions or not emoteData.AnimationOptions.Prop then
+        DebugPrint("rpemotes:props statebag: no prop emote named", value.Emote)
+        return
+    end
+
+    DebugPrint("creating props")
+    addProps(emoteData.AnimationOptions, value.TextureVariation or nil, -1, ply, skipWait)
+end
+
+AddStateBagChangeHandler('rpemotes:props', nil, function(bagName, key, value, reserved, replicated)
+    if replicated then return end
+    local ply = GetPlayerFromStateBagName(bagName)
+    -- Not on this client yet (joining, or out of scope): the loop below makes the props when the player comes in.
+    if ply == 0 then return end
+    syncPlayerProps(ply, value)
+end)
+
+-- The handler above only runs when a player's props state changes. A player who joins, or who comes back into scope,
+-- after someone started a prop emote got that change while the emoting player wasn't on their client yet, so the
+-- props were never made and nothing tried again before that player's next emote. Once a second, every player on
+-- this client whose state asks for props that this client never made gets them.
+CreateThread(function()
+    while true do
+        Wait(1000)
+        for _, ply in ipairs(GetActivePlayers()) do
+            local ped = GetPlayerPed(ply)
+            if ped ~= 0 and not ServerProps[ped] and DoesEntityExist(ped) then
+                local value = Player(GetPlayerServerId(ply)).state["rpemotes:props"]
+                if type(value) == "table" and value.Emote ~= nil then
+                    ServerProps[ped] = {} -- taken now, so the next pass doesn't make them twice
+                    CreateThread(function()
+                        syncPlayerProps(ply, value, true)
+                    end)
+                end
+            end
         end
-        DebugPrint("time to finish loading ped (ms)", GetGameTimer() - gameTime)
-        addProps(emoteData.AnimationOptions, value.TextureVariation or nil, -1, ply)
     end
 end)
 
