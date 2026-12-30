@@ -183,18 +183,20 @@ function LoadAnim(dict)
     end
 end
 
+---@return boolean loaded
 function LoadPropDict(model)
-    if HasModelLoaded(GetHashKey(model)) then return end
+    if HasModelLoaded(GetHashKey(model)) then return true end
     RequestModel(GetHashKey(model))
     local timeout = 2000
     while not HasModelLoaded(GetHashKey(model)) and timeout > 0 do
         Wait(5)
         timeout = timeout - 5
     end
-    if timeout == 0 then
+    if not HasModelLoaded(GetHashKey(model)) then
         DebugPrint("Loading model " .. model .. " timed out")
-        return
+        return false
     end
+    return true
 end
 
 function RequestWalking(set)
@@ -531,58 +533,93 @@ ServerProps = {
 }
 
 
----Deletes the props this client made for a player's ped, then makes the ones `value` asks for.
+local MAX_PROP_ATTEMPTS = 5
+
+---@type table<integer, {ped: integer, attempts: integer, retryAt?: integer}>
+local propSyncs = {}
+
+local function deletePedProps(ped)
+    if not ServerProps[ped] then return end
+    for _, prop in pairs(ServerProps[ped]) do
+        SetEntityAsMissionEntity(prop, false, false)
+        DeleteEntity(prop)
+    end
+    ServerProps[ped] = nil
+end
+
+---@param value any a player's 'rpemotes:props' state
+---@return AnimationOptions?
+local function getPropOptions(value)
+    if type(value) ~= "table" or value.Emote == nil then return end
+    local emoteData = value.emoteType == EmoteType.SHARED and SharedEmoteData[value.Emote] or EmoteData[value.Emote]
+    local options = emoteData and emoteData.AnimationOptions
+    return options and options.Prop and options or nil
+end
+
+---Deletes the props this client made for a player, then makes the ones `value` asks for.
 ---@param ply integer player index on this client
 ---@param value any the player's 'rpemotes:props' state
 ---@param skipWait? boolean don't wait for EmoteDuration (the emote started a while ago)
 local function syncPlayerProps(ply, value, skipWait)
+    local serverId = GetPlayerServerId(ply)
     local ped = GetPlayerPed(ply)
+    local previous = propSyncs[serverId]
 
-    if ServerProps[ped] and #ServerProps[ped] > 0 then
-        for _, v in pairs(ServerProps[ped]) do
-            SetEntityAsMissionEntity(v, false, false)
-            DeleteEntity(v)
-        end
-        DebugPrint("Deleted props for player. rpemotes statebag update")
-        ServerProps[ped] = nil
+    propSyncs[serverId] = nil
+    if previous then deletePedProps(previous.ped) end
+    deletePedProps(ped)
+
+    local options = getPropOptions(value)
+    if not options or ped == 0 or not DoesEntityExist(ped) then return end
+
+    local isRetry = previous and previous.ped == ped and previous.retryAt and skipWait
+    local sync = { ped = ped, attempts = isRetry and previous.attempts + 1 or 1 }
+    propSyncs[serverId] = sync
+
+    local function isCurrent()
+        return propSyncs[serverId] == sync and GetPlayerPed(ply) == ped and DoesEntityExist(ped)
     end
 
-    if type(value) ~= "table" or value.Emote == nil then return end
-    -- The ped isn't there yet: the loop below makes the props once it is.
-    if ped == 0 or not DoesEntityExist(ped) then return end
+    if addProps(options, value.TextureVariation, -1, ply, skipWait, isCurrent) then return end
+    if propSyncs[serverId] ~= sync then return end
 
-    ServerProps[ped] = ServerProps[ped] or {}
-    local emoteData = value.emoteType == EmoteType.SHARED and SharedEmoteData[value.Emote] or EmoteData[value.Emote]
-    if not emoteData or not emoteData.AnimationOptions or not emoteData.AnimationOptions.Prop then
-        DebugPrint("rpemotes:props statebag: no prop emote named", value.Emote)
-        return
+    deletePedProps(ped)
+    if sync.attempts < MAX_PROP_ATTEMPTS then
+        sync.retryAt = GetGameTimer() + 1000 * 2 ^ sync.attempts
     end
-
-    DebugPrint("creating props")
-    addProps(emoteData.AnimationOptions, value.TextureVariation or nil, -1, ply, skipWait)
+    DebugPrint("Could not make the props of", value.Emote, "attempt", sync.attempts)
 end
 
 AddStateBagChangeHandler('rpemotes:props', nil, function(bagName, key, value, reserved, replicated)
     if replicated then return end
     local ply = GetPlayerFromStateBagName(bagName)
-    -- Not on this client yet (joining, or out of scope): the loop below makes the props when the player comes in.
     if ply == 0 then return end
     syncPlayerProps(ply, value)
 end)
 
--- The handler above only runs when a player's props state changes. A player who joins, or who comes back into scope,
--- after someone started a prop emote got that change while the emoting player wasn't on their client yet, so the
--- props were never made and nothing tried again before that player's next emote. Once a second, every player on
--- this client whose state asks for props that this client never made gets them.
+---@param ply integer
+---@param ped integer
+---@return boolean
+local function needsPropSync(ply, ped)
+    local sync = propSyncs[GetPlayerServerId(ply)]
+    if sync and sync.ped == ped then
+        return sync.retryAt ~= nil and GetGameTimer() >= sync.retryAt
+    end
+    return ply ~= PlayerId()
+end
+
 CreateThread(function()
     while true do
         Wait(1000)
+        for serverId, sync in pairs(propSyncs) do
+            if not DoesEntityExist(sync.ped) then propSyncs[serverId] = nil end
+        end
+
         for _, ply in ipairs(GetActivePlayers()) do
             local ped = GetPlayerPed(ply)
-            if ped ~= 0 and not ServerProps[ped] and DoesEntityExist(ped) then
+            if ped ~= 0 and DoesEntityExist(ped) and needsPropSync(ply, ped) then
                 local value = Player(GetPlayerServerId(ply)).state["rpemotes:props"]
-                if type(value) == "table" and value.Emote ~= nil then
-                    ServerProps[ped] = {} -- taken now, so the next pass doesn't make them twice
+                if getPropOptions(value) then
                     CreateThread(function()
                         syncPlayerProps(ply, value, true)
                     end)

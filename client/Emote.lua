@@ -30,6 +30,7 @@ local EmoteCancelPlaying = false
 local currentEmote = {}
 local sentCurrentEmote = false
 local attachedProp
+local propsPed
 local previewPropVersion = 0
 local scenarioObjects = {
     `p_amb_coffeecup_01`,
@@ -89,6 +90,10 @@ end)
 CreateThread(function()
     while true do
         Wait(1000) -- Check every second
+
+        if propsPed and propsPed ~= PlayerPedId() then
+            DestroyAllProps()
+        end
 
         local currentModel = GetEntityModel(PlayerPedId())
 
@@ -347,9 +352,15 @@ local function addProp(data)
         return false
     end
 
-    LoadPropDict(data.prop1)
+    if not LoadPropDict(data.prop1) then return false end
+
+    if data.isCurrent and not data.isCurrent() then
+        SetModelAsNoLongerNeeded(data.prop1)
+        return false
+    end
 
     attachedProp = CreateObject(GetHashKey(data.prop1), x, y, z + 0.2, data.playerId ~= nil and Config.UseOldPropSpawning, false, false)
+    if not DoesEntityExist(attachedProp) then return false end
 
     if data.textureVariation ~= nil then
         SetObjectTextureVariation(attachedProp, data.textureVariation)
@@ -384,8 +395,10 @@ end
 ---@param textureVariation? integer
 ---@param ped? integer
 ---@param playerId? integer
----@param skipWait? boolean Skip the EmoteDuration wait (used for preview peds)
-function addProps(animOption, textureVariation, ped, playerId, skipWait)
+---@param skipWait? boolean Skip the EmoteDuration wait
+---@param isCurrent? fun(): boolean Checked after each model load; the caller cleans up when addProps returns false
+---@return boolean success
+function addProps(animOption, textureVariation, ped, playerId, skipWait, isCurrent)
     if not skipWait then
         Wait(animOption and animOption.EmoteDuration or 0)
     end
@@ -400,19 +413,22 @@ function addProps(animOption, textureVariation, ped, playerId, skipWait)
             textureVariation = textureVariation,
             ped = ped,
             noCollision = noCollision,
-            playerId = playerId
+            playerId = playerId,
+            isCurrent = isCurrent
         })
     end
 
     if not attach(animOption.Prop, animOption.PropBone, animOption.PropPlacement, animOption.PropNoCollision) then
-        return
+        return false
     end
 
     if animOption.SecondProp
         and not attach(animOption.SecondProp, animOption.SecondPropBone, animOption.SecondPropPlacement, animOption.SecondPropNoCollision)
     then
-        DestroyAllProps()
+        if not isCurrent then DestroyAllProps(not playerId) end
+        return false
     end
+    return true
 end
 
 function EmotePlayOnNonPlayerPed(ped, name)
@@ -581,6 +597,7 @@ function DestroyAllProps(isNonPlayer)
         end
         PreviewPedProps = {}
     else
+        propsPed = nil
         if Config.UseOldPropSpawning then
             ClearEmoteProps()
         else
@@ -862,6 +879,7 @@ function OnEmotePlay(name, textureVariation, emoteType)
         if Config.UseOldPropSpawning then
             addProps(animOption, textureVariation, PlayerPedId(), PlayerId(), false)
         else
+            propsPed = PlayerPedId()
             TriggerServerEvent('rpemotes:server:setState', 'rpemotes:props', {Emote = name, TextureVariation = textureVariation, emoteType = emoteType})
         end
             -- Ptfx is on the prop, then we need to sync it
